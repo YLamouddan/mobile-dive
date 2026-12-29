@@ -1,0 +1,120 @@
+name: Build unsigned Mobile Dive IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-dive-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode and install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -d /Applications/Xcode_27.3.0.app ]]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_27.3.0.app/Contents/Developer" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR=/Applications/Xcode_27.3.0.app/Contents/Developer
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          command -v xcodegen >/dev/null || brew install xcodegen
+          if ! command -v rustup >/dev/null; then
+            brew install rustup
+            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+            export PATH="$(brew --prefix rustup)/bin:$PATH"
+          fi
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup default 1.95.0
+          rustup target add --toolchain 1.95.0 aarch64-apple-ios
+          rustc --version
+          xcodegen --version
+
+      - name: Run upstream offline checks
+        run: make test
+
+      - name: Prepare pinned dependencies and Xcode project
+        env:
+          FLIGHT_FETCH_LOCKED: '1'
+          RUSTUP_TOOLCHAIN: '1.95.0'
+        run: bash Tools/prepare.sh
+
+      - name: Archive physical iPhone app without signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -project build/TestFlight/src/MobileDive.xcodeproj \
+            -scheme MobileDive \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/MobileDive.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            | tee "$RUNNER_TEMP/xcodebuild.log"
+
+      - name: Package IPA and signing metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/MobileDive.xcarchive/Products/Applications/MobileDive.app"
+          test -d "$app"
+          test -d "$app/PlugIns/MobileDiveRoute.appex"
+          test -d "$app/PlugIns/DiveControls.appex"
+          test -d "$app/Frameworks/WebRTC.framework"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload" dist/signing
+          ditto "$app" "$RUNNER_TEMP/ipa/Payload/MobileDive.app"
+          cp build/TestFlight/src/MobileDive.entitlements dist/signing/
+          cp build/TestFlight/src/Flight.entitlements dist/signing/MobileDiveRoute.entitlements
+          cp iOS/project.yml dist/signing/project.yml
+          python3 - "$app" <<'PY'
+          import pathlib, plistlib, sys
+          app = pathlib.Path(sys.argv[1])
+          for bundle in [app, app/'PlugIns/MobileDiveRoute.appex', app/'PlugIns/DiveControls.appex']:
+              info = plistlib.loads((bundle/'Info.plist').read_bytes())
+              assert (bundle/info['CFBundleExecutable']).is_file()
+              print(info['CFBundleIdentifier'], info['CFBundleShortVersionString'], info['CFBundleVersion'])
+          PY
+          (cd "$RUNNER_TEMP/ipa" && /usr/bin/ditto -c -k --keepParent Payload "$GITHUB_WORKSPACE/dist/MobileDive.ipa")
+          unzip -tq dist/MobileDive.ipa
+          git rev-parse HEAD > dist/source-commit.txt
+          (cd dist && shasum -a 256 MobileDive.ipa > SHA256SUMS)
+          cat > dist/signing/README.txt <<'EOF'
+          Unsigned IPA. Sign the app, embedded WebRTC framework and both extensions with your own valid profiles.
+          The original bundle IDs are preserved so the route provider reference remains consistent.
+          Preserve the packet-tunnel-provider entitlement for the main app and route extension.
+          Resolve the app's keychain groups and both DiveControlGroup Info.plist values using your signing team's App Identifier Prefix.
+          See project.yml and the accompanying entitlement templates. If changing bundle IDs, also update the matching route provider reference in source and rebuild.
+          A successful compilation does not verify signing, device pairing or Skydive account access.
+          EOF
+
+      - name: Upload IPA and signing metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: MobileDive-unsigned-${{ github.run_number }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ github.run_number }}
+          path: |
+            ${{ runner.temp }}/xcodebuild.log
+            build/TestFlight/flight-core.log
+          if-no-files-found: ignore
