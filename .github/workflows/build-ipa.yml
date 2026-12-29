@@ -44,6 +44,13 @@ jobs:
           rustc --version
           xcodegen --version
 
+      - name: Install Metal shader compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -downloadComponent MetalToolchain
+          xcrun --sdk iphoneos metal --version
+
       - name: Run upstream offline checks
         run: make test
 
