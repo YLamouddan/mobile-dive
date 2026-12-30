@@ -9,6 +9,7 @@ import Foundation
 @MainActor final class RecoveryTunnel {
     static let providerID=(Bundle.main.bundleIdentifier ?? "io.github.pallavag.skydive.live")+".route"
     private var session:NETunnelProviderSession?
+    private var lastProviderReply="not-checked"
     private(set) var shared=false
     /// Another VPN was up when ours started, so iOS has disconnected it.
     private(set) var displaced=false
@@ -46,6 +47,7 @@ import Foundation
             session=nil
         }
         shared=false
+        lastProviderReply="not-checked"
         let manager:NETunnelProviderManager
         do {
             let current=try await Self.existing()
@@ -124,7 +126,7 @@ import Foundation
                 #if DIVE_FLIGHT
                 // The provider answers only after its route and packet reader
                 // are installed. A status transition alone isn't sufficient.
-                let ready=await progress() >= 0
+                let ready=await progress(timeout:1500) >= 0
                 try Task.checkCancellation()
                 guard connection.status == .connected else {throw FlightFault.vpnLost}
                 if !ready {continue}
@@ -134,7 +136,8 @@ import Foundation
             if ContinuousClock.now-began >= .milliseconds(1350), Self.idle(connection) {break}
         }
         try Task.checkCancellation()
-        throw FlightFault.vpnStart.traced(await Self.reason(connection))
+        let reason=await Self.reason(connection)
+        throw FlightFault.vpnStart.traced("\(reason) · provider \(lastProviderReply)")
     }
     /// Apple's error domain and number, never its text.
     nonisolated private static func describe(_ error:Error)->String {
@@ -173,10 +176,15 @@ extension RecoveryTunnel {
     var connected:Bool { shared || session?.status == .connected }
     /// An observation failure must never hold up cancelling or stopping the VPN.
     /// Every answer also renews the route, which ends by itself without its app.
-    func progress() async -> Int {
+    func progress(timeout:Int=400) async -> Int {
         guard !shared else { return -4 }
         guard connected else { return -1 }
-        guard let packet=await send([0x44,1]), packet.count==2, packet.first==1, let mask=packet.last else { return -2 }
+        guard let packet=await send([0x44,1],timeout:timeout) else { return -2 }
+        guard packet.count==2, packet.first==1, let mask=packet.last else {
+            lastProviderReply="unexpected-reply-length \(packet.count)"
+            return -2
+        }
+        lastProviderReply="ready"
         return Int(mask)
     }
     /// Point our own route at the port the pairing service is using.
@@ -190,30 +198,35 @@ extension RecoveryTunnel {
         guard !shared else { return }
         _=await send([0x44,3,on ? 1:0])
     }
-    private func send(_ bytes:[UInt8]) async -> Data? {
-        guard let current=session, current.status == .connected else { return nil }
-        return await withCheckedContinuation { completion in
+    private func send(_ bytes:[UInt8],timeout:Int=400) async -> Data? {
+        guard let current=session, current.status == .connected else {
+            lastProviderReply="not-connected"
+            return nil
+        }
+        let result:(Data?,String)=await withCheckedContinuation { completion in
             let reply=FlightRouteReply(completion)
             do {
                 try current.sendProviderMessage(Data(bytes)) { packet in
-                    Task { @MainActor in reply.finish(packet) }
+                    Task { @MainActor in reply.finish(packet,reason:packet == nil ? "nil-reply" : "reply") }
                 }
-            } catch { reply.finish(nil); return }
+            } catch { reply.finish(nil,reason:Self.describe(error)); return }
             Task { @MainActor in
-                try? await Task.sleep(for:.milliseconds(400))
-                reply.finish(nil)
+                try? await Task.sleep(for:.milliseconds(timeout))
+                reply.finish(nil,reason:"timeout")
             }
         }
+        lastProviderReply=result.1
+        return result.0
     }
 }
 
 @MainActor private final class FlightRouteReply {
-    var completion:CheckedContinuation<Data?,Never>?
-    init(_ completion:CheckedContinuation<Data?,Never>){self.completion=completion}
-    func finish(_ packet:Data?) {
+    var completion:CheckedContinuation<(Data?,String),Never>?
+    init(_ completion:CheckedContinuation<(Data?,String),Never>){self.completion=completion}
+    func finish(_ packet:Data?,reason:String) {
         guard let resume=completion else {return}
         completion=nil
-        resume.resume(returning:packet)
+        resume.resume(returning:(packet,reason))
     }
 }
 #endif
